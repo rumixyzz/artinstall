@@ -1,0 +1,106 @@
+#!/bin/sh
+# artinstall
+# authored by Rumi
+
+# internet connectivity
+if ! ping -c 2 artixlinux.org >/dev/null 2>&1; then
+	exit 1
+fi
+
+# necessary inputs
+printf "Username (e.g. billytucker): "
+read userName
+
+lsblk -l
+printf "Disk (e.g. /dev/sda): "
+read diskLoc
+
+ls /usr/share/zoneinfo
+printf "Time Zone (e.g. America/New_York): "
+read timeZone
+
+printf "Host Name (e.g. billycomputer): "
+read hostName
+
+if [ -z "$diskLoc" ] || [ -z "$userName" ] || [ -z "$timeZone" ] || [ -z "$hostName" ]; then
+	exit 1
+fi
+[ -e "/usr/share/zoneinfo/${timeZone}" ] || exit 1
+[ -b "$diskLoc" ] || exit 1
+
+# confirmation
+printf "Are you sure you want to start install? $diskLoc will be wiped fully. (Enter = 'Yes, continue'. Ctrl+C = 'No, cancel'): "
+read confirmation
+
+for i in 5 4 3 2 1; do
+    printf "%d" "$i"
+    for j in 1 2 3; do
+        sleep 0.33
+        printf "."
+    done
+done
+printf "\n"
+
+# partitioning
+sudo wipefs -a "$diskLoc" # wipe disk
+sudo sfdisk --delete "$diskLoc"
+
+sudo sfdisk "$diskLoc" <<EOF
+label: gpt
+
+,1G,U
+,60G
+,
+EOF
+
+partprobe "$diskLoc"
+sleep 2
+
+bootPartLoc="$(lsblk -ln -o NAME "$diskLoc" | sed -n '2p' | sed "s|^|/dev/|")"
+rootPartLoc="$(lsblk -ln -o NAME "$diskLoc" | sed -n '3p' | sed "s|^|/dev/|")"
+homePartLoc="$(lsblk -ln -o NAME "$diskLoc" | sed -n '4p' | sed "s|^|/dev/|")"
+
+# format partitions
+mkfs.fat -F32 "$bootPartLoc"
+mkfs.ext4 "$rootPartLoc"
+mkfs.ext4 "$homePartLoc"
+
+# mount partitions
+mount "$rootPartLoc" /mnt || exit 1
+mkdir /mnt/boot /mnt/home || exit 1
+mount "$bootPartLoc" /mnt/boot || exit 1
+mount "$homePartLoc" /mnt/home || exit
+
+# install packages
+basestrap /mnt base base-devel linux linux-firmware sof-firmware pulseaudio networkmanager networkmanager-runit efibootmgr grub vim bash
+
+fstabgen -U /mnt >> /mnt/etc/fstab
+
+artix-chroot /mnt /bin/sh <<EOF
+ln -sf "/usr/share/zoneinfo/${timeZone}" /etc/localtime
+
+echo "en_US.UTF-8 UTF-8" >> /etc/locale.gen
+locale-gen
+
+echo "LANG=en_US.UTF-8" > /etc/locale.conf
+echo "${hostName}" > /etc/hostname
+
+hwclock --systohc
+
+echo "Enter your root password (and do not forget this) (e.g 'password'):"
+passwd
+
+useradd -m -G wheel -s /bin/bash "$userName"
+echo "Enter your user's password (and do not forget this either) (same e.g): "
+passwd "$userName"
+
+ln -s /etc/runit/sv/NetworkManager /etc/runit/runsvdir/default/
+
+mkinitcpio -P
+
+grub-install --target=x86_64-efi --efi-directory=/boot --bootloader-id=GRUB
+grub-mkconfig -o /boot/grub/grub.cfg
+
+EOF
+
+echo "All done."
